@@ -118,9 +118,9 @@ def text_config(source: dict) -> dict:
     out["rms_norm_eps"] = float(raw.get("rms_norm_eps", 1e-6))
     out["final_logit_softcapping"] = float(raw.get("final_logit_softcapping") or 0.0)
     tied = raw.get("tie_word_embeddings", source.get("tie_word_embeddings", True))
-    if tied is not True:
-        raise ValueError("Gemma 4 ties its token table and output head")
-    out["tie_word_embeddings"] = True
+    if type(tied) is not bool:
+        raise ValueError("Gemma 4 tie_word_embeddings must be boolean")
+    out["tie_word_embeddings"] = tied
     for key in ("bos_token_id", "eos_token_id", "pad_token_id"):
         if key in raw:
             out[key] = raw[key]
@@ -504,8 +504,12 @@ def build_model(base, gguf: GGUFFile, *, mtp: GGUFFile | None = None,
         model.add(Parameter(name, shape, _direct(source, tensor, shape), direct_format="fp32",
                             residency=name.split("/", 1)[0]))
 
-    # The tied table: the head reads it as a projection, the embedding gathers its rows.
-    matrix("text/output_head", "token_embd.weight", (vocab, h), ("text/final_hidden",))
+    if config["tie_word_embeddings"]:
+        # The tied table: the head reads it as a projection, the embedding gathers its rows.
+        matrix("text/output_head", "token_embd.weight", (vocab, h), ("text/final_hidden",))
+    else:
+        matrix("text/token_embedding", "token_embd.weight", (vocab, h), ())
+        matrix("text/output_head", "output.weight", (vocab, h), ("text/final_hidden",))
     vector("text/final_norm", "output_norm.weight", (h,))
     for i, kind in enumerate(config["layer_types"]):
         g, p = f"blk.{i}.", f"text/layers/{i}/"
@@ -636,10 +640,15 @@ def gemma4_gguf(model, recipe, sources):
             fmt = formats[name] = "bf16" if parameter.projection else parameter.direct_format
             recipe.assign(name, format=fmt, method=cast_direct, source=parameter.source,
                           **({"activation_policy": "A16Only"} if parameter.projection else {}))
-        elif parameter.projection:
+        elif parameter.projection or name == "text/token_embedding":
             fmt = formats[name] = parameter.source.read_encoded(0, 1).format
-            recipe.assign(name, format=fmt, method=import_encoded, source=parameter.source,
-                          activation_policy="AllowA8")
+            recipe.assign(
+                name,
+                format=fmt,
+                method=import_encoded,
+                source=parameter.source,
+                **({"activation_policy": "AllowA8"} if parameter.projection else {}),
+            )
         else:
             recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)
     for i, kind in enumerate(model.config["layer_types"]):

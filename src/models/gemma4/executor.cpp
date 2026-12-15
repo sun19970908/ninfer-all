@@ -247,7 +247,7 @@ struct Executor::Impl {
     std::unique_ptr<models::DividedHead> divided_head, divided_draft_head;
     mutable std::mutex expert_stats_mutex;
     ExpertDeliveryStats expert_startup_stats;
-    Weight head; // tied token table
+    Weight head, embedding; // embedding aliases head when word embeddings are tied
     const float* final_norm = nullptr;
     DeviceBuffer inv_freq_sliding, inv_freq_full;
     // The full-attention rotations of every position, (cos, sin) [slots][rotary pairs]: the keys a
@@ -415,6 +415,12 @@ struct Executor::Impl {
         hold_base.assign(options.sequences, kNoHold);
         const auto& w = model.weights();
         head          = matrix(model, {w.output_head});
+        embedding     = w.token_embedding == w.output_head
+                            ? head
+                            : native_weight(model.weight(w.token_embedding).view);
+        if (w.token_embedding != w.output_head && !is_gguf(embedding.qtype)) {
+            throw std::invalid_argument("gemma4: text/token_embedding must be stored as GGUF blocks");
+        }
         final_norm    = fp32(model, w.final_norm, hidden);
         // RoPE frequencies, as the reference computes them in FP32. Under YaRN the full-attention
         // blocks' proportional schedule (over the whole head, its first rotary_pairs_full pairs
@@ -1315,9 +1321,10 @@ struct Executor::Impl {
             if (std::size_t(n) * hidden * 4 > spine_embed.bytes) {
                 throw std::logic_error("gemma4: a DSpine block wider than its token rows");
             }
-            gguf::dequantize_rows(ops::detail::gguf_type(head.qtype), head.qdata, row_bytes(head),
-                                  hidden, static_cast<const std::int32_t*>(ids.data), n, scratch,
-                                  hidden, on);
+            gguf::dequantize_rows(ops::detail::gguf_type(embedding.qtype), embedding.qdata,
+                                  row_bytes(embedding), hidden,
+                                  static_cast<const std::int32_t*>(ids.data), n, scratch, hidden,
+                                  on);
             kernels::scale(scratch, std::int64_t(n) * hidden, std::sqrt(float(hidden)), on);
             kernels::f32_to_bf16(scratch, static_cast<__nv_bfloat16*>(rows.data),
                                  std::int64_t(n) * hidden, on);
@@ -1878,8 +1885,9 @@ struct Executor::Impl {
 
     // The embeddings of `tokens` ids (the staged tokens by default), scaled, into FP32 h [T][H].
     void embed(int tokens, float* h, const std::int32_t* ids = nullptr) {
-        gguf::dequantize_rows(ops::detail::gguf_type(head.qtype), head.qdata, row_bytes(head),
-                              hidden, ids != nullptr ? ids : static_cast<const std::int32_t*>(d_tokens.p),
+        gguf::dequantize_rows(ops::detail::gguf_type(embedding.qtype), embedding.qdata,
+                              row_bytes(embedding), hidden,
+                              ids != nullptr ? ids : static_cast<const std::int32_t*>(d_tokens.p),
                               tokens, h, hidden, stream);
         kernels::scale(h, std::int64_t(tokens) * hidden, std::sqrt(float(hidden)), stream);
     }

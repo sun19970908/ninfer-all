@@ -18,6 +18,7 @@ struct TextConfig {
     std::uint32_t max_position_embeddings = 0;
     float rms_norm_eps                    = 0;
     float final_logit_softcapping         = 0; // 0: none
+    bool tie_word_embeddings              = true;
     // true: full attention; false: sliding-window attention.
     std::vector<bool> full_attention;
 

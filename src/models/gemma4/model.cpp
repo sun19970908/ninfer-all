@@ -264,7 +264,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     TextWeights weights;
     weights.output_head = b.parameter("text/output_head", {config.vocab_size, h},
                                       {"text/final_hidden"});
-    weights.final_norm  = b.direct("text/final_norm", {h}, QType::FP32);
+    const bool has_token_embedding = reader.directory().bindings.contains("text/token_embedding");
+    if (!config.tie_word_embeddings && !has_token_embedding) {
+        throw artifact::ArtifactError("gemma4: untied text model requires text/token_embedding");
+    }
+    weights.token_embedding =
+        has_token_embedding ? b.parameter("text/token_embedding", {config.vocab_size, h})
+                            : weights.output_head;
+    weights.final_norm = b.direct("text/final_norm", {h}, QType::FP32);
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
         const std::string p = "text/layers/" + std::to_string(i) + "/";
         const std::string a = p + "attention/";

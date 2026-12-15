@@ -78,14 +78,18 @@ DENSE = dict(enable_moe_block=False, num_experts=None, top_k_experts=None,
              moe_intermediate_size=None)
 
 
-def _release(tmp_path, value_q8=False, dense=False, up_q6=False):
+def _release(tmp_path, value_q8=False, dense=False, up_q6=False, untied=False):
     """A two-block Gemma 4 release: the HF text files and a GGUF in llama.cpp's naming. With
     `value_q8` the sliding block's V is Q8_0 beside Q4_0 Q and K, as a mixed-format quantization
     stores it. With `dense` the blocks have the MLP alone, as the 31B's do. With `up_q6` the
-    sliding block's MLP up projection is Q6_K beside its Q4_0 gate."""
+    sliding block's MLP up projection is Q6_K beside its Q4_0 gate. With `untied` the output head
+    is stored separately from token embeddings."""
     hf = tmp_path / "hf"
     hf.mkdir()
-    (hf / "config.json").write_text(json.dumps(_hf_config(**(DENSE if dense else {}))))
+    text_overrides = dict(DENSE if dense else {})
+    if untied:
+        text_overrides["tie_word_embeddings"] = False
+    (hf / "config.json").write_text(json.dumps(_hf_config(**text_overrides)))
     vocab = {f"t{i}": i for i in range(VOCAB - 2)}
     (hf / "tokenizer.json").write_text(json.dumps({
         "model": {"type": "BPE", "vocab": vocab, "merges": []},
@@ -109,6 +113,8 @@ def _release(tmp_path, value_q8=False, dense=False, up_q6=False):
         stored[name] = values
 
     block("token_embd.weight", (VOCAB, HIDDEN), TYPE_Q6_K, _q6_k(generator, VOCAB, HIDDEN))
+    if untied:
+        block("output.weight", (VOCAB, HIDDEN), TYPE_Q8_0, _q8_0(generator, VOCAB, HIDDEN))
     vector("output_norm.weight", (HIDDEN,))
     for i, full in enumerate((False, True)):
         g = f"blk.{i}."
@@ -157,7 +163,7 @@ def test_text_config_takes_the_26b_geometry_and_refuses_other_variants():
     assert config["rope_theta_full"] == 1e6 and config["rope_theta_sliding"] == 1e4
     for bad in (dict(hidden_size_per_layer_input=256), dict(num_kv_shared_layers=4),
                 dict(attention_k_eq_v=False), dict(hidden_activation="gelu"),
-                dict(tie_word_embeddings=False), dict(layer_types=["full_attention"])):
+                dict(tie_word_embeddings="false"), dict(layer_types=["full_attention"])):
         with pytest.raises(ValueError):
             gemma4.text_config(_hf_config(**bad))
 
@@ -198,6 +204,31 @@ def test_the_artifact_stores_the_gguf_rows_and_vectors_as_they_are(tmp_path):
         assert np.array_equal(router, stored["blk.0.ffn_gate_inp.weight"].reshape(-1))
         scale = np.frombuffer(stored_bytes("text/layers/1/moe/expert_scale"), dtype=np.float32)
         assert np.array_equal(scale, stored["blk.1.ffn_down_exps.scale"])
+
+
+def test_an_untied_release_keeps_token_embedding_and_output_head_apart(tmp_path):
+    from tools.artifact.reader import Artifact
+    from tools.convert.pipeline import convert
+    from tools.convert.recipe import Recipe
+    from tools.convert.sources.safetensors import SafetensorsSource
+
+    hf, path, stored = _release(tmp_path, dense=True, untied=True)
+    output = tmp_path / "gemma.ninfer"
+    with SafetensorsSource(hf) as base, GGUFFile(path) as gguf:
+        model = gemma4.build_model(base, gguf)
+        recipe = Recipe(model)
+        gemma4.gemma4_gguf(model, recipe, {"base": base, "gguf": gguf})
+        convert(model, recipe, output, device="cpu")
+    with Artifact(output) as artifact:
+        directory = artifact.directory
+        assert directory.components["text"]["config"]["tie_word_embeddings"] is False
+        bindings = directory.bindings
+        assert "text/token_embedding" in bindings
+        assert "text/output_head" in bindings
+        assert artifact.by_id[bindings["text/token_embedding"]["object"]].format == "gguf_q6_k"
+        assert artifact.by_id[bindings["text/output_head"]["object"]].format == "gguf_q8_0"
+        assert artifact.read_object(bindings["text/token_embedding"]["object"]) == stored["token_embd.weight"].tobytes()
+        assert artifact.read_object(bindings["text/output_head"]["object"]) == stored["output.weight"].tobytes()
 
 
 def test_a_dense_release_converts_with_the_mlp_alone(tmp_path):

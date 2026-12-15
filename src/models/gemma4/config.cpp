@@ -46,6 +46,10 @@ TextConfig parse_text_config(const Json& value) {
     out.max_position_embeddings = integer(value, "max_position_embeddings");
     out.rms_norm_eps            = real(value, "rms_norm_eps", true);
     out.final_logit_softcapping = real(value, "final_logit_softcapping", false);
+    if (value.contains("tie_word_embeddings") && !value.at("tie_word_embeddings").is_boolean()) {
+        throw std::invalid_argument("gemma4 config: tie_word_embeddings must be boolean");
+    }
+    out.tie_word_embeddings     = value.value("tie_word_embeddings", true);
     out.num_attention_heads     = integer(value, "num_attention_heads");
     out.num_key_value_heads     = integer(value, "num_key_value_heads");
     out.head_dim                = integer(value, "head_dim");

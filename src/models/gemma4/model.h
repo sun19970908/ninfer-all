@@ -63,7 +63,7 @@ struct LayerWeights {
 };
 
 struct TextWeights {
-    WeightId output_head, final_norm; // the head is also the token table
+    WeightId token_embedding, output_head, final_norm; // tied models alias token_embedding to output_head
     std::vector<LayerWeights> layers;
 };
 
